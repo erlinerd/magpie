@@ -815,6 +815,18 @@ var effortInOutputConfig = regexp.MustCompile(`(?i)glm-5\.[23](?:$|[-.:/\[])|min
 // (api.deepseek.com/anthropic) takes the effort in output_config.
 const deepseekHost = "api.deepseek.com"
 
+// isDeepSeekAnthropic is whether p is DeepSeek's own Anthropic endpoint.
+// Checked against api.deepseek.com/anthropic on 2026-11-05: it takes a
+// tool_addition nowhere — an assistant message's is refused with
+// "`tool_addition` blocks can only be in `system` messages", and a system
+// one's with "system: unknown variant `tool_addition`, expected `text`" —
+// so Claude Code's deferred-tool blocks come out before the first ask,
+// like Kimi's (#2042), not after a refusal taught it. A tool_reference
+// inside a tool_result whose tool is in the request's tools stays taken.
+func isDeepSeekAnthropic(p provider.Provider, to provider.Protocol) bool {
+	return provider.HostOf(p.Base(to)) == deepseekHost
+}
+
 // deepseekEfforts are the levels DeepSeek's models think at: its thinking
 // guide maps minimal to low, medium and xhigh to high, and ultra to max.
 // A budget a client sent is fitted to them when the model's own list is

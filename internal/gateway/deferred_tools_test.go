@@ -18,6 +18,10 @@ import (
 // nothing; DeepSeek takes a tool_addition naming a tool, and refuses one
 // defining it, a tool_removal and a message's tool_reference with a 422.
 // Both take a tool_reference inside a tool_result.
+// (Checked against api.deepseek.com again on 2026-11-05: a tool_addition
+// is taken nowhere now — see TestDeepSeekAnthropicIsStrippedUpFront and
+// isDeepSeekAnthropic. This vendor keeps the 10-14 answers, on a host
+// that is not DeepSeek's own, for the learn-from-a-refusal path.)
 type deferredVendor struct {
 	deepseek bool
 	mu       sync.Mutex
@@ -198,5 +202,64 @@ func TestDeferredToolBlocksRefusedOnceLeftOut(t *testing.T) {
 	post(deferredBody("other/deepseek-chat", ccAddRef))
 	if got := takes.sent(); len(got) != 1 || !strings.Contains(got[0], `"tool_addition"`) {
 		t.Fatalf("a provider that takes tool_addition was sent %q", got)
+	}
+}
+
+// DeepSeek's own Anthropic endpoint (checked against api.deepseek.com on
+// 2026-11-05) takes a tool_addition nowhere: an assistant message's is
+// refused with "`tool_addition` blocks can only be in `system` messages",
+// a system one's with "system: unknown variant `tool_addition`, expected
+// `text`". So its requests are stripped up front (isDeepSeekAnthropic),
+// not after a refusal taught it; a body stripped is one it takes.
+func TestDeepSeekAnthropicIsStrippedUpFront(t *testing.T) {
+	p := provider.Provider{ID: "deepseek", Name: "DeepSeek", Key: "k",
+		Anthropic: "https://api.deepseek.com/anthropic", Models: []string{"deepseek-chat"}}
+	if !isDeepSeekAnthropic(p, provider.Anthropic) {
+		t.Fatal("DeepSeek's own endpoint was not recognized")
+	}
+	other := provider.Provider{ID: "other", Name: "Other", Key: "k",
+		Anthropic: "https://api.example.invalid/anthropic", Models: []string{"deepseek-chat"}}
+	if isDeepSeekAnthropic(other, provider.Anthropic) {
+		t.Fatal("another host was taken for DeepSeek's endpoint")
+	}
+	// the shape DeepSeek is sent: no tool_addition anywhere, a definition
+	// it carried joined the tools list, a tool_result's tool_reference kept
+	body := deferredBody("deepseek/deepseek-chat", ccAddDef)
+	out := string(withoutDeferredTools([]byte(body)))
+	if strings.Contains(out, `"tool_addition"`) {
+		t.Fatalf("the stripped body still carried a tool_addition: %s", out)
+	}
+	if !strings.Contains(out, `"tool_reference"`) || !strings.Contains(out, `"tool_name":"Read"`) {
+		t.Fatalf("the stripped body lost the ToolSearch answer's tool_reference: %s", out)
+	}
+}
+
+// A ToolSearch answer whose content carries the definition itself, as
+// newer Claude Code builds send it, goes out as the tool_reference
+// DeepSeek expects there, its tool on the request's tools list.
+func TestToolResultDefinitionBecomesReferenceAndJoinsTools(t *testing.T) {
+	body := `{"model":"m","max_tokens":8,"stream":false,` +
+		`"tools":[{"name":"ToolSearch","description":"find tools","input_schema":{"type":"object"}}],` +
+		`"messages":[` +
+		`{"role":"user","content":"find a reader"},` +
+		`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"ToolSearch","input":{"query":"read"}}]},` +
+		`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_01","content":[{"type":"tool_definition","definition":{"name":"Read","description":"read a file","input_schema":{"type":"object"}}}]}]},` +
+		`{"role":"user","content":"go"}]}`
+	out := string(withoutDeferredTools([]byte(body)))
+	if !strings.Contains(out, `"tool_reference"`) || !strings.Contains(out, `"tool_name":"Read"`) {
+		t.Fatalf("the definition did not become a named reference: %s", out)
+	}
+	if strings.Contains(out, `"tool_definition"`) {
+		t.Fatalf("the stripped body still carried a tool_definition: %s", out)
+	}
+	if !strings.Contains(out, `{"name":"Read","description":"read a file","input_schema":{"type":"object"}}`) {
+		t.Fatalf("the definition did not join the tools list: %s", out)
+	}
+	if !strings.Contains(out, `"tool_use_id":"toolu_01"`) {
+		t.Fatalf("the tool_result lost its id: %s", out)
+	}
+	// a body with only the nested definition is still one that gets worked
+	if !hasDeferredTools([]byte(body)) {
+		t.Fatal("a nested tool_definition was not seen as a deferred tool")
 	}
 }

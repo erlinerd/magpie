@@ -321,13 +321,14 @@ func deferredBlock(typ string) bool {
 // content. A tool_reference inside a tool_result (ToolSearch's answer) is
 // not one.
 func hasDeferredTools(body []byte) bool {
-	if !bytes.Contains(body, []byte(`"tool_addition"`)) && !bytes.Contains(body, []byte(`"tool_removal"`)) && !bytes.Contains(body, []byte(`"tool_reference"`)) {
+	if !bytes.Contains(body, []byte(`"tool_addition"`)) && !bytes.Contains(body, []byte(`"tool_removal"`)) && !bytes.Contains(body, []byte(`"tool_reference"`)) && !bytes.Contains(body, []byte(`"tool_definition"`)) {
 		return false
 	}
 	found := false
 	getIn(body, "messages").ForEach(func(_, m gjson.Result) bool {
 		m.Get("content").ForEach(func(_, b gjson.Result) bool {
-			found = deferredBlock(b.Get("type").String())
+			found = deferredBlock(b.Get("type").String()) ||
+				b.Get("type").String() == "tool_result" && bytes.Contains([]byte(b.Get("content").Raw), []byte(`"tool_definition"`))
 			return !found
 		})
 		return !found
@@ -365,6 +366,7 @@ func withoutDeferredTools(body []byte) []byte {
 			continue
 		}
 		var kept []json.RawMessage
+		changed := false
 		for _, b := range c.Array() {
 			if b.Get("type").String() == "tool_addition" && b.Get("tool.type").String() == "tool_definition" {
 				def := b.Get("tool.definition")
@@ -373,11 +375,21 @@ func withoutDeferredTools(body []byte) []byte {
 					have[name.String()] = true
 				}
 			}
+			if b.Get("type").String() == "tool_result" && bytes.Contains([]byte(b.Get("content").Raw), []byte(`"tool_definition"`)) {
+				// a ToolSearch answer whose content carries the definition,
+				// not only the name: the definition joins the tools list and
+				// the block goes as the tool_reference a tool_result takes
+				if fixed := resultDefinitionRef(b, &tools, have); fixed != nil {
+					kept = append(kept, fixed)
+					changed = true
+					continue
+				}
+			}
 			if !deferredBlock(b.Get("type").String()) {
 				kept = append(kept, json.RawMessage(b.Raw))
 			}
 		}
-		if len(kept) == len(c.Array()) {
+		if !changed && len(kept) == len(c.Array()) {
 			out = append(out, raw)
 			continue
 		}
@@ -404,6 +416,56 @@ func withoutDeferredTools(body []byte) []byte {
 		fields["tools"] = tools
 	}
 	return withFields(body, fields)
+}
+
+// resultDefinitionRef is a tool_result whose content carries a
+// tool_definition — the ToolSearch answer of newer Claude Code builds:
+// each definition joins the request's tools (*tools, have), and the block
+// is left behind as the tool_reference a tool_result's content takes.
+// DeepSeek's Anthropic endpoint refuses the definition there with
+// "unknown variant `tool_definition`, expected `tool_reference`"
+// (api.deepseek.com, checked 2026-11-05), and takes the reference when the
+// tool is on the request's tools list. nil when the result can't be read.
+func resultDefinitionRef(b gjson.Result, tools *[]json.RawMessage, have map[string]bool) json.RawMessage {
+	var m map[string]json.RawMessage
+	if json.Unmarshal([]byte(b.Raw), &m) != nil {
+		return nil
+	}
+	content := b.Get("content")
+	if !content.IsArray() {
+		return nil
+	}
+	items := make([]json.RawMessage, 0, len(content.Array()))
+	for _, item := range content.Array() {
+		if item.Get("type").String() != "tool_definition" {
+			items = append(items, json.RawMessage(item.Raw))
+			continue
+		}
+		def := item.Get("definition")
+		name := def.Get("name").String()
+		if def.IsObject() && name != "" && !have[name] {
+			*tools = append(*tools, json.RawMessage(def.Raw))
+			have[name] = true
+		}
+		if name == "" {
+			return nil // a definition without a name: leave the result alone
+		}
+		ref, err := marshalPlain(map[string]string{"type": "tool_reference", "tool_name": name})
+		if err != nil {
+			return nil
+		}
+		items = append(items, ref)
+	}
+	body, err := marshalPlain(items)
+	if err != nil {
+		return nil
+	}
+	m["content"] = body
+	out, err := marshalPlain(m)
+	if err != nil {
+		return nil
+	}
+	return out
 }
 
 // toolLoadedText is what a model is told of a tool ToolSearch loaded, where
